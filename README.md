@@ -1,2 +1,2 @@
 # scalpbot
-kalshi scalp bot
+polymarket scalp bot
