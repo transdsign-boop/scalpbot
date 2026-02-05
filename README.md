@@ -1,0 +1,2 @@
+# scalpbot
+kalshi scalp bot
