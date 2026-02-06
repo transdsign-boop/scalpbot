@@ -1,0 +1,9 @@
+{
+  "starting_balance": 1000.0,
+  "final_balance": 1000.0,
+  "total_pnl": 0.0,
+  "total_trades": 0,
+  "win_rate": 0,
+  "total_fees": 0.0,
+  "trades": []
+}

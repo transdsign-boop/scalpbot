@@ -1,0 +1,6 @@
+frontend/node_modules
+web/static/dist
+__pycache__
+*.pyc
+.git
+.gitignore
