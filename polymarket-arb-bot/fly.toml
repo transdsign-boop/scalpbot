@@ -4,20 +4,23 @@
 #
 
 app = 'polymarket-arb-bot-wispy-feather-9300'
-primary_region = 'lhr'
+primary_region = 'ams'
 
 [build]
 
 [env]
-  ASSETS = 'btc,eth,sol,xrp'
+  ASSETS = 'btc'
+  ASYM_ENABLED = 'false'
   ASYM_TARGET_COST = '0.97'
+  LIVE_MAX_ORDER_VALUE = '10'
+  LIVE_MODE = 'true'
   MIN_TIME_REMAINING = '60'
-  ORDER_SIZE = '100'
+  ORDER_SIZE = '20'
   PERSIST_PATH = '/data/bot_state.json'
-  POLL_INTERVAL = '1.0'
+  POLL_INTERVAL = '0.3'
   SIM_BALANCE = '1000'
   TAKER_FEE_RATE = '0.02'
-  TARGET_PAIR_COST = '0.99'
+  TARGET_PAIR_COST = '0.98'
   VERBOSE = 'false'
   WEB_ENABLED = 'true'
   WEB_HOST = '0.0.0.0'
@@ -36,5 +39,5 @@ primary_region = 'lhr'
 
 [[vm]]
   count = 1
-  size = 'shared-cpu-1x'
-  memory = '256mb'
+  size = 'performance-2x'
+  memory = '4096mb'

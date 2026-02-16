@@ -1,21 +1,22 @@
 """
-Polymarket 15-Min Crypto Arb Bot
+Polymarket 5-Min Crypto Arb Bot
 =================================
-Replicates distinct-baguette's strategy on Polymarket using sandbox execution.
+Pure structural arb + asymmetric leg-in strategy on Polymarket.
 
 Strategy:
   PURE STRUCTURAL ARB: Buy YES + NO simultaneously when combined ask < $1.00.
   Guaranteed $1.00 payout regardless of outcome. Profit = $1.00 - combined cost.
 
+  ASYMMETRIC LEG-IN: Buy cheap side, wait for other side to dip, pair up.
+
 Uses REAL orderbook data from Polymarket CLOB API.
-Executes in SANDBOX mode — no real funds, simulated fills.
+Supports sandbox (simulated fills) and live (real CLOB orders) modes.
 
 Usage:
   python -m src.bot
 """
 
 import time
-import sys
 import json
 import signal
 import requests
@@ -27,7 +28,7 @@ from typing import Optional
 
 from . import config
 from .market_lookup import find_active_markets, CryptoMarket
-from .orderbook import fetch_market_books, MarketBooks, format_book, compute_taker_fee
+from .orderbook import fetch_market_books, MarketBooks, compute_taker_fee
 from .sandbox import SandboxEngine
 from .ws_orderbook import LiveBookManager
 
@@ -43,7 +44,7 @@ class AsymState:
     first_leg_side: str = "" # "yes" or "no"
     first_leg_time: float = 0.0
     first_leg_price: float = 0.0
-    first_leg_size: int = 0
+    first_leg_size: float = 0
     first_leg_cost: float = 0.0
     target_combined: float = 0.0
     second_leg_price: float = 0.0
@@ -82,15 +83,18 @@ class AsymState:
 # ============================================================================
 
 class ArbBot:
-    def __init__(self, state_manager=None, starting_balance=None):
-        self.engine = SandboxEngine(starting_balance=starting_balance, state_manager=state_manager)
+    def __init__(self, state_manager=None, starting_balance=None, engine=None):
+        if engine is not None:
+            self.engine = engine
+        else:
+            self.engine = SandboxEngine(starting_balance=starting_balance, state_manager=state_manager)
         self.scan_count = 0
         self.arb_detections = 0
         self.running = True
         self.active_markets: dict[str, CryptoMarket] = {}  # slug -> market
         self.state_manager = state_manager
 
-        # Token ID → market slug mapping for WebSocket callbacks
+        # Token ID -> market slug mapping for WebSocket callbacks
         self._token_to_slug: dict[str, str] = {}
 
         # WebSocket orderbook manager
@@ -101,6 +105,9 @@ class ArbBot:
 
         # Lock to prevent concurrent arb execution on same market
         self._arb_locks: dict[str, threading.Lock] = {}
+
+        # Settlement retry tracking: slug -> next_retry_time
+        self._settle_retry_after: dict[str, float] = {}
 
         # Asymmetric leg-in state: slug -> AsymState
         self._asym_states: dict[str, AsymState] = {}
@@ -118,17 +125,12 @@ class ArbBot:
         """
         Compute order size based on available balance and number of active markets.
         Ensures we reserve capital for completing pairs across all markets.
-        Each market needs 2 legs (YES + NO) at ~$0.50 each = ~$1.00/market.
         """
         num_markets = max(len(config.ASSETS), 1)
-        # Total slots = markets * 2 legs. Use half the balance as budget
-        # (reserve the other half for pair completions and fees).
         slots = num_markets * 2
         budget_per_slot = self.engine.balance / slots if slots > 0 else 0
-        # At ~$0.50/share, budget_per_slot buys this many shares:
         avg_price = 0.50
         affordable = int(budget_per_slot / avg_price) if avg_price > 0 else 0
-        # Cap at config.ORDER_SIZE, minimum 5 shares
         size = max(5, min(affordable, config.ORDER_SIZE))
         return size
 
@@ -136,10 +138,10 @@ class ArbBot:
         self.running = False
         self.book_manager.stop()
         self._executor.shutdown(wait=False)
-        print("\n\n  ⏹  Shutting down...")
+        print("\n\n  Shutting down...")
 
     def run(self):
-        """Main bot loop — WebSocket-driven with REST fallback."""
+        """Main bot loop -- WebSocket-driven with REST fallback."""
         self._print_banner()
 
         # Start WebSocket connection
@@ -163,7 +165,7 @@ class ArbBot:
         self._print_final_summary()
 
     def _on_book_update(self, token_id: str):
-        """Called by WebSocket on every orderbook change — this is the hot path."""
+        """Called by WebSocket on every orderbook change -- this is the hot path."""
         slug = self._token_to_slug.get(token_id)
         if not slug:
             return
@@ -185,7 +187,7 @@ class ArbBot:
         asym = self._asym_states.get(slug)
         asym_active = asym and asym.status in ("one_leg_held", "abandoning")
 
-        # Check pure arb strategy (non-blocking — arb lock prevents double-entry)
+        # Check pure arb strategy (non-blocking -- arb lock prevents double-entry)
         arb_fired = False
         if not asym_active:
             arb_fired = self._check_pure_arb(market, books)
@@ -195,7 +197,7 @@ class ArbBot:
             self._check_asymmetric(market, books)
 
     def _maintenance_cycle(self):
-        """Periodic maintenance — discovery, expiry, status updates. Runs every POLL_INTERVAL."""
+        """Periodic maintenance -- discovery, expiry, status updates. Runs every POLL_INTERVAL."""
         self.scan_count += 1
 
         # --- Check for expired markets ---
@@ -220,7 +222,7 @@ class ArbBot:
                     self.book_manager.subscribe([
                         market.yes_token_id, market.no_token_id
                     ])
-                    print(f"\n  📡 New market: {market}")
+                    print(f"\n  New market: {market}")
 
         # --- REST fallback: poll REST when WS has no data for active markets ---
         ws_connected = self.book_manager.is_connected
@@ -292,8 +294,7 @@ class ArbBot:
 
     def _check_pure_arb(self, market: CryptoMarket, books: MarketBooks) -> bool:
         """
-        Strategy 1: Buy both sides simultaneously.
-        Trigger when YES ask + NO ask < TARGET_PAIR_COST.
+        Strategy 1: Buy YES + NO when combined ask < TARGET_PAIR_COST.
         Returns True if an arb was executed.
         """
         cost = books.combined_ask_cost
@@ -332,13 +333,13 @@ class ArbBot:
             return False  # Another thread is already executing on this market
 
         try:
-            # 🚨 ARB DETECTED — Execute both legs in PARALLEL
             self.arb_detections += 1
-            profit_pct = (1.0 - actual_combined) / actual_combined * 100
+            spread = 1.0 - actual_combined
+            profit_pct = spread / actual_combined * 100
             t_start = time.monotonic()
 
             print(f"\n  {'='*60}")
-            print(f"  🚨 PURE ARB: {market.asset.upper()} | {market.slug}")
+            print(f"  PURE ARB: {market.asset.upper()} | {market.slug}")
             print(f"  YES@${yes_avg:.4f} + NO@${no_avg:.4f} = "
                   f"${actual_combined:.4f}")
             print(f"  Profit: ${net_profit:.4f} ({profit_pct:.2f}%) "
@@ -347,27 +348,39 @@ class ArbBot:
                   f"Time left: {market.time_remaining}s")
             print(f"  {'='*60}")
 
-            # Fire both legs simultaneously
-            yes_future = self._executor.submit(
-                self.engine.sim_buy, market.slug, market.asset, "yes", books, fillable)
-            no_future = self._executor.submit(
-                self.engine.sim_buy, market.slug, market.asset, "no", books, fillable)
+            # --- LEG 1: Buy YES ---
+            yes_fill_result = self.engine.sim_buy(
+                market.slug, market.asset, "yes", books, fillable)
 
-            yes_fill_result = yes_future.result(timeout=5)
-            no_fill_result = no_future.result(timeout=5)
+            if not yes_fill_result:
+                print(f"  [REJECT] YES leg rejected")
+                return True  # Signal was real, execution failed
+
+            # --- LEG 2: Buy NO ---
+            no_fill_result = self.engine.sim_buy(
+                market.slug, market.asset, "no", books, fillable)
 
             elapsed_ms = (time.monotonic() - t_start) * 1000
 
             if yes_fill_result and no_fill_result:
                 real_combined = yes_fill_result.price + no_fill_result.price
-                print(f"  ✅ EXECUTED: {yes_fill_result.size} YES "
+                print(f"  EXECUTED: {yes_fill_result.size} YES "
                       f"@ ${yes_fill_result.price:.4f} + "
                       f"{no_fill_result.size} NO @ ${no_fill_result.price:.4f}")
-                print(f"  ⚡ Parallel fill in {elapsed_ms:.0f}ms | "
+                print(f"  Fill in {elapsed_ms:.0f}ms | "
                       f"Combined: ${real_combined:.4f}")
             else:
-                print(f"  ⚠️  Partial fill — YES: {bool(yes_fill_result)}, "
-                      f"NO: {bool(no_fill_result)}")
+                # Second leg failed — sell back the first leg to avoid naked position
+                print(f"  [WARN] Second leg FAILED — selling back first leg")
+                sellback = self.engine.sim_sell(
+                    market.slug, market.asset, "yes", books,
+                    yes_fill_result.size)
+                if sellback:
+                    print(f"  [SELLBACK] Sold {sellback.size} YES "
+                          f"@ ${sellback.price:.4f} "
+                          f"(bought @ ${yes_fill_result.price:.4f})")
+                else:
+                    print(f"  [CRITICAL] Sellback FAILED — naked YES position!")
         finally:
             if lock:
                 lock.release()
@@ -395,11 +408,9 @@ class ArbBot:
                 self.state_manager._state.asymmetric_states.pop(slug, None)
 
     def _compute_asym_order_size(self) -> int:
-        """Compute order size for asymmetric trades — capped at ORDER_SIZE//2 and exposure limit."""
-        base = config.ORDER_SIZE // 2  # 50 shares max vs 100 for pure arb
-        # Cap by exposure: max ASYM_MAX_EXPOSURE_PCT of balance at risk per market
+        """Compute order size for asymmetric trades."""
+        base = config.ORDER_SIZE // 2
         max_exposure = self.engine.balance * config.ASYM_MAX_EXPOSURE_PCT
-        # At ~$0.48/share, max_exposure buys this many:
         affordable = int(max_exposure / config.ASYM_LEG_CEILING) if config.ASYM_LEG_CEILING > 0 else 0
         return max(5, min(base, affordable))
 
@@ -412,7 +423,6 @@ class ArbBot:
         asym = self._asym_states.get(slug)
 
         if asym is None:
-            # No active state — try entry
             self._asym_seek_entry(market, books)
         elif asym.status == "one_leg_held":
             self._asym_seek_completion(market, books, asym)
@@ -446,31 +456,19 @@ class ArbBot:
         if yes_ask is None and no_ask is None:
             return
 
-        # Pick cheapest side
         if yes_ask is not None and no_ask is not None:
             if yes_ask <= no_ask:
                 cheap_side, cheap_price = "yes", yes_ask
-                other_price = no_ask
             else:
                 cheap_side, cheap_price = "no", no_ask
-                other_price = yes_ask
         elif yes_ask is not None:
             cheap_side, cheap_price = "yes", yes_ask
-            other_price = None
         else:
             cheap_side, cheap_price = "no", no_ask
-            other_price = None
 
         # --- Guard: price ceiling ---
         if cheap_price > config.ASYM_LEG_CEILING:
             return
-
-        # --- Guard: combined cost target achievable ---
-        # If we already know both sides, check combined feasibility
-        if other_price is not None and cheap_price + other_price >= config.ASYM_TARGET_COST:
-            # Combined is already too high, only enter if the cheap side is really cheap
-            # (the other side needs to drop)
-            pass  # Allow entry — we're betting the other side will dip
 
         # --- Guard: exposure cap ---
         order_size = self._compute_asym_order_size()
@@ -480,7 +478,6 @@ class ArbBot:
         if lock and not lock.acquire(blocking=False):
             return
         try:
-            # Execute first leg
             fill = self.engine.sim_buy(slug, market.asset, cheap_side, books, order_size)
             if not fill:
                 return
@@ -499,7 +496,7 @@ class ArbBot:
             self._persist_asym_state(slug, state)
 
             print(f"\n  {'='*60}")
-            print(f"  📐 ASYM ENTRY: {market.asset.upper()} | {slug}")
+            print(f"  ASYM ENTRY: {market.asset.upper()} | {slug}")
             print(f"  Bought {fill.size} {cheap_side.upper()} @ ${fill.price:.4f} "
                   f"(cost ${fill.cost + fill.fee:.4f})")
             print(f"  Target combined: ${target_combined:.4f} | "
@@ -520,7 +517,7 @@ class ArbBot:
             asym.abandon_reason = "timeout"
             self._asym_states[slug] = asym
             self._persist_asym_state(slug, asym)
-            print(f"  ⏰ ASYM TIMEOUT: {market.asset.upper()} {slug} — "
+            print(f"  ASYM TIMEOUT: {market.asset.upper()} {slug} -- "
                   f"switching to abandon after {elapsed:.0f}s")
             self._asym_try_abandon(market, books, asym)
             return
@@ -532,7 +529,6 @@ class ArbBot:
         if other_ask is None:
             return
 
-        # Check if combined cost meets target
         combined = asym.first_leg_price + other_ask
         if combined >= asym.target_combined:
             return  # Not cheap enough yet
@@ -554,14 +550,13 @@ class ArbBot:
             real_combined = asym.first_leg_price + fill.price
             profit = 1.0 - real_combined
             print(f"\n  {'='*60}")
-            print(f"  ✅ ASYM PAIRED: {market.asset.upper()} | {slug}")
+            print(f"  ASYM PAIRED: {market.asset.upper()} | {slug}")
             print(f"  {asym.first_leg_side.upper()} @ ${asym.first_leg_price:.4f} + "
                   f"{other_side.upper()} @ ${fill.price:.4f} = ${real_combined:.4f}")
             print(f"  Expected profit: ${profit:.4f}/share on {fill.size} shares "
                   f"(waited {elapsed:.0f}s)")
             print(f"  {'='*60}")
 
-            # Paired position will settle normally. Remove asym tracking.
             self._remove_asym_state(slug)
         finally:
             if lock:
@@ -577,7 +572,6 @@ class ArbBot:
         if best_bid is None or best_bid <= 0:
             return
 
-        # Stoploss check: only sell if bid >= STOPLOSS_PCT * entry price
         min_sell_price = asym.first_leg_price * config.ASYM_STOPLOSS_PCT
         if best_bid < min_sell_price:
             if not asym.abandon_reason.startswith("timeout"):
@@ -595,7 +589,7 @@ class ArbBot:
 
             loss = asym.first_leg_cost - (fill.cost - fill.fee)
             print(f"\n  {'='*60}")
-            print(f"  🔻 ASYM ABANDON: {market.asset.upper()} | {slug}")
+            print(f"  ASYM ABANDON: {market.asset.upper()} | {slug}")
             print(f"  Sold {fill.size} {side.upper()} @ ${fill.price:.4f} "
                   f"(bought @ ${asym.first_leg_price:.4f})")
             print(f"  Loss: ${loss:.4f} | Reason: {asym.abandon_reason}")
@@ -611,18 +605,15 @@ class ArbBot:
         if not self.state_manager:
             return
 
-        # Build orderbook data
         yes_bids = [[level.price, level.size] for level in books.yes_book.bids[:10]]
         yes_asks = [[level.price, level.size] for level in books.yes_book.asks[:10]]
         no_bids = [[level.price, level.size] for level in books.no_book.bids[:10]]
         no_asks = [[level.price, level.size] for level in books.no_book.asks[:10]]
 
-        # Check if there's an arb opportunity
         arb_opportunity = False
         if books.combined_ask_cost and books.combined_ask_cost < config.TARGET_PAIR_COST:
             arb_opportunity = True
 
-        # Size at best ask (changes more frequently than price)
         yes_ask_size = books.yes_book.asks[0].size if books.yes_book.asks else 0
         no_ask_size = books.no_book.asks[0].size if books.no_book.asks else 0
 
@@ -632,6 +623,8 @@ class ArbBot:
             "question": market.question,
             "end_time": market.end_time,
             "time_remaining": market.time_remaining,
+            "yes_token_id": market.yes_token_id,
+            "no_token_id": market.no_token_id,
             "yes_ask": books.yes_ask,
             "no_ask": books.no_ask,
             "yes_ask_size": yes_ask_size,
@@ -650,50 +643,68 @@ class ArbBot:
         if not market:
             return
 
+        # Cooldown: don't retry settlement too frequently for deferred markets
+        retry_after = self._settle_retry_after.get(slug, 0)
+        if time.time() < retry_after:
+            return
+
         # Clean up any asymmetric state for this market
         self._remove_asym_state(slug)
 
         if slug not in self.engine.positions:
-            # No position — just clean up
+            # No position -- just clean up
             token_ids = [market.yes_token_id, market.no_token_id]
             self.book_manager.unsubscribe(token_ids)
             for tid in token_ids:
                 self._token_to_slug.pop(tid, None)
             self._arb_locks.pop(slug, None)
+            self._settle_retry_after.pop(slug, None)
             del self.active_markets[slug]
             if self.state_manager:
                 self.state_manager.remove_market(slug)
             return
 
-        # Try to get the actual result from the API (retry up to 5 times)
+        # Try to get the actual result from the API (retry up to 3 times)
         outcome = None
-        for attempt in range(5):
+        for attempt in range(3):
             outcome = self._fetch_outcome(slug)
             if outcome:
                 break
-            time.sleep(3)  # Wait 3s between retries for API to update
+            time.sleep(2)
 
         if not outcome:
-            # For arb positions (both sides bought), outcome doesn't matter
-            # — one side always wins $1/share. Use "up" as default.
             pos = self.engine.positions[slug]
             if pos.yes_shares > 0 and pos.no_shares > 0:
-                outcome = "up"  # Doesn't matter, payout is same either way
-                print(f"\n  ⏳ Outcome unavailable for {slug}, settling arb (either side wins)")
+                outcome = "up"  # Doesn't matter for paired positions
+                print(f"\n  Outcome unavailable for {slug}, settling arb (either side wins)")
+            elif market.condition_id and hasattr(self.engine, 'get_oracle_outcome'):
+                # Try on-chain oracle for one-sided positions
+                outcome = self.engine.get_oracle_outcome(market.condition_id)
+                if outcome:
+                    print(f"\n  On-chain outcome for {slug}: {outcome.upper()}")
+                else:
+                    # Defer — retry in 30 seconds
+                    self._settle_retry_after[slug] = time.time() + 30
+                    print(f"\n  [WAIT] Outcome unavailable for {slug} — "
+                          f"retrying in 30s")
+                    return
             else:
-                import random
-                outcome = random.choice(["up", "down"])
-                print(f"\n  🎲 Outcome unavailable for {slug}, random settlement")
+                # Defer — retry in 30 seconds
+                self._settle_retry_after[slug] = time.time() + 30
+                print(f"\n  [WAIT] Outcome unavailable for {slug} — "
+                      f"retrying in 30s")
+                return
 
         result = self.engine.settle_market(slug, outcome)
         if result:
-            emoji = "✅" if result.profit > 0 else "❌"
-            print(f"\n  {emoji} SETTLED: {market.asset.upper()} {slug} "
-                  f"→ {outcome.upper()} | "
-                  f"Invested: ${result.invested:.2f} → Payout: ${result.payout:.2f} | "
+            emoji = "+" if result.profit > 0 else "-"
+            print(f"\n  [{emoji}] SETTLED: {market.asset.upper()} {slug} "
+                  f"-> {outcome.upper()} | "
+                  f"Invested: ${result.invested:.2f} -> Payout: ${result.payout:.2f} | "
                   f"Profit: ${result.profit:+.4f}")
 
-        # Clean up — unsubscribe from WebSocket, remove mappings
+        # Clean up
+        self._settle_retry_after.pop(slug, None)
         token_ids = [market.yes_token_id, market.no_token_id]
         self.book_manager.unsubscribe(token_ids)
         for tid in token_ids:
@@ -717,7 +728,6 @@ class ArbBot:
                 for m in items:
                     if not isinstance(m, dict):
                         continue
-                    # Check outcomePrices — resolved market has 1.0/0.0
                     outcomes_raw = m.get("outcomes", "[]")
                     prices_raw = m.get("outcomePrices", "[]")
                     try:
@@ -725,7 +735,6 @@ class ArbBot:
                         prices = json.loads(prices_raw) if isinstance(prices_raw, str) else prices_raw
                     except (json.JSONDecodeError, TypeError):
                         continue
-                    # If market is closed, the winning outcome has price ~1.0
                     if m.get("closed"):
                         for i, price in enumerate(prices):
                             if float(price) > 0.9 and i < len(outcomes):
@@ -739,15 +748,15 @@ class ArbBot:
         return None
 
     def _print_banner(self):
+        mode = "LIVE" if config.LIVE_MODE else "SANDBOX"
         print(f"""
 {'='*65}
-  🤖 POLYMARKET 15-MIN CRYPTO ARB BOT — SANDBOX MODE
+  POLYMARKET 5-MIN CRYPTO ARB BOT -- {mode} MODE
 {'='*65}
   Strategy:   Pure arb + Asymmetric leg-in (asym={'ON' if config.ASYM_ENABLED else 'OFF'})
-  Mode:       SANDBOX (simulated fills, real orderbook data)
-  Feed:       WebSocket (real-time push, ~50ms latency)
+  Mode:       {mode}
+  Feed:       WebSocket (real-time push)
   Execution:  Parallel legs (ThreadPoolExecutor)
-  Balance:    ${config.SIM_BALANCE:,.2f} USDC (simulated)
   Assets:     {', '.join(a.upper() for a in config.ASSETS)}
   Threshold:  Combined ask < ${config.TARGET_PAIR_COST:.3f}
   Order size: up to {config.ORDER_SIZE} shares/leg (dynamic)
@@ -767,12 +776,11 @@ class ArbBot:
     def _print_final_summary(self):
         print(f"""
 {'='*65}
-  🏁 FINAL SUMMARY
+  FINAL SUMMARY
 {'='*65}""")
         self.engine.print_status()
         self.engine.print_trade_log(last_n=20)
 
-        # Export
         try:
             self.engine.export_results("sandbox_results.json")
         except:

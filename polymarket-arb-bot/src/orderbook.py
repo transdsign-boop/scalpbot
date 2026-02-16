@@ -166,13 +166,22 @@ def fetch_market_books(yes_token_id: str, no_token_id: str) -> MarketBooks:
     return MarketBooks(yes_book=yes_book, no_book=no_book)
 
 
-def compute_taker_fee(price: float, size: float) -> float:
+def compute_taker_fee(price: float, size: float, action: str = "buy") -> float:
     """
-    Compute Polymarket taker fee for 15-min crypto markets.
-    Fee = base_rate * min(price, 1 - price) * size
+    Compute Polymarket taker fee.
+    Buy:  fee = base_rate * min(price, 1-price) * (size / price)
+    Sell: fee = base_rate * min(price, 1-price) * size
+    Rounded to 4dp, minimum 0.0001 USDC.
     """
-    fee_pct = config.TAKER_FEE_RATE * min(price, 1.0 - price)
-    return fee_pct * size * price
+    if price <= 0 or size <= 0:
+        return 0.0
+    complement = min(price, 1.0 - price)
+    if action == "buy":
+        raw = config.TAKER_FEE_RATE * complement * (size / price)
+    else:
+        raw = config.TAKER_FEE_RATE * complement * size
+    fee = round(raw, 4)
+    return fee if fee >= 0.0001 else 0.0
 
 
 def format_book(book: OrderBook, label: str, depth: int = 5) -> str:

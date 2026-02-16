@@ -1,12 +1,12 @@
 """
 Market Lookup
 =============
-Discovers active 15-minute crypto up/down markets on Polymarket.
+Discovers active 5-minute crypto up/down markets on Polymarket.
 
-Market slug format: {asset}-updown-15m-{unix_timestamp}
-e.g. btc-updown-15m-1768502700
+Market slug format: {asset}-updown-5m-{unix_timestamp}
+e.g. btc-updown-5m-1768502700
 
-The timestamp is the FLOOR of the current time to the nearest 15-min boundary.
+The timestamp is the FLOOR of the current time to the nearest 5-min boundary.
 These are EVENT slugs queried via the Gamma API, not the CLOB API.
 
 Each market has two tokens:
@@ -26,9 +26,9 @@ from . import config
 
 @dataclass
 class CryptoMarket:
-    """Represents a single 15-min up/down market."""
-    asset: str                  # btc, eth, sol
-    slug: str                   # btc-updown-15m-1768502700
+    """Represents a single 5-min up/down market."""
+    asset: str                  # btc
+    slug: str                   # btc-updown-5m-1768502700
     condition_id: str           # 0x... (market condition ID)
     yes_token_id: str           # clobTokenId for Up side
     no_token_id: str            # clobTokenId for Down side
@@ -50,21 +50,21 @@ class CryptoMarket:
                 f"{self.time_remaining}s remaining")
 
 
-def _get_current_15m_timestamp() -> int:
-    """Get the unix timestamp for the current 15-minute window start.
+def _get_current_5m_timestamp() -> int:
+    """Get the unix timestamp for the current 5-minute window start.
 
     Slug timestamps use floor division (round DOWN to window start),
     NOT ceil (which would give the window end).
     """
     now = int(time.time())
-    period = 15 * 60  # 900 seconds
+    period = 5 * 60  # 300 seconds
     return (now // period) * period
 
 
-def _get_upcoming_15m_timestamps(count: int = 1) -> list[int]:
-    """Get timestamps for current + next few 15-min windows."""
-    base = _get_current_15m_timestamp()
-    period = 15 * 60
+def _get_upcoming_5m_timestamps(count: int = 1) -> list[int]:
+    """Get timestamps for current + next few 5-min windows."""
+    base = _get_current_5m_timestamp()
+    period = 5 * 60
     return [base + (i * period) for i in range(count)]
 
 
@@ -107,7 +107,7 @@ def _parse_market_from_gamma(asset: str, m: dict) -> Optional[CryptoMarket]:
         end_dt = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
         end_ts = int(end_dt.timestamp())
     except (ValueError, TypeError):
-        end_ts = int(time.time()) + 900  # fallback 15 min
+        end_ts = int(time.time()) + 300  # fallback 5 min
 
     slug = m.get("slug", m.get("market_slug", ""))
 
@@ -132,14 +132,14 @@ def discover_markets_by_slug(asset: str) -> list[CryptoMarket]:
     Discover markets by constructing expected slugs and querying Gamma API.
 
     This is the primary and most reliable discovery method.
-    Slug format: {asset}-updown-15m-{unix_timestamp}
+    Slug format: {asset}-updown-5m-{unix_timestamp}
     Queried via: GET gamma-api.polymarket.com/markets?slug={slug}
     """
     markets = []
-    timestamps = _get_upcoming_15m_timestamps()
+    timestamps = _get_upcoming_5m_timestamps()
 
     for ts in timestamps:
-        slug = f"{asset}-updown-15m-{ts}"
+        slug = f"{asset}-updown-5m-{ts}"
         try:
             url = f"{config.GAMMA_HOST}/markets"
             resp = requests.get(url, params={"slug": slug}, timeout=5)
@@ -170,14 +170,14 @@ def discover_markets_by_slug(asset: str) -> list[CryptoMarket]:
 
 def discover_markets_gamma(asset: str) -> list[CryptoMarket]:
     """
-    Discover active 15-min markets via Gamma events API.
+    Discover active 5-min markets via Gamma events API.
     Constructs the event slug and fetches markets from the event.
     """
     markets = []
-    timestamps = _get_upcoming_15m_timestamps()
+    timestamps = _get_upcoming_5m_timestamps()
 
     for ts in timestamps:
-        slug = f"{asset}-updown-15m-{ts}"
+        slug = f"{asset}-updown-5m-{ts}"
         try:
             url = f"{config.GAMMA_HOST}/events"
             resp = requests.get(url, params={"slug": slug}, timeout=5)

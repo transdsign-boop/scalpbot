@@ -1,110 +1,85 @@
 import React from 'react'
-import { formatMoney, formatPnl } from '../lib/utils'
 
-export default function Positions({ positions, asymmetricStates }) {
-  const positionList = Object.entries(positions || {})
+const fmt = (v) => '$' + Math.abs(v || 0).toFixed(2)
 
-  const asymStates = asymmetricStates || {}
-
-  // Summary
-  let totalInvested = 0
-  let totalPayout = 0
-  let totalAtRisk = 0
-  positionList.forEach(([slug, pos]) => {
-    totalInvested += pos.total_invested || 0
-    if (pos.yes_shares > 0 && pos.no_shares > 0) {
-      totalPayout += Math.min(pos.yes_shares, pos.no_shares) * 1.0
-    }
-    // At-risk: one-sided positions from asymmetric strategy
-    const asym = asymStates[slug]
-    if (asym && asym.status === 'one_leg_held') {
-      totalAtRisk += asym.first_leg_cost || 0
-    }
-  })
-  const totalProfit = totalPayout - totalInvested
+export default function Positions({ positions }) {
+  const list = Object.entries(positions || {})
+  if (list.length === 0) return null
 
   return (
-    <div className="bg-slate-800 rounded-lg">
-      <div className="px-4 py-3 border-b border-slate-700/50">
-        <h2 className="text-sm font-semibold text-slate-300 uppercase tracking-wider">
-          Open Positions
-          {positionList.length > 0 && (
-            <span className="ml-2 text-xs font-normal text-slate-500">({positionList.length})</span>
-          )}
-        </h2>
-      </div>
+    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+      {list.map(([slug, pos]) => {
+        const yes = pos.yes_shares || 0
+        const no = pos.no_shares || 0
+        const pairs = Math.min(yes, no)
+        const isArb = pairs >= 1 && Math.abs(yes - no) < Math.max(pairs * 0.5, 2)
+        const combined = (pos.yes_avg_cost || 0) + (pos.no_avg_cost || 0)
+        const payout = pairs * 1.0
+        const asset = (pos.asset || slug.split('-')[0]).toUpperCase()
+        const excessYes = yes - pairs
+        const excessNo = no - pairs
 
-      {positionList.length === 0 ? (
-        <div className="p-6 text-center text-slate-500 text-sm">
-          No open positions
-        </div>
-      ) : (
-        <div className="p-4 space-y-3">
-          {/* Summary bar */}
-          <div className="rounded-md p-3 bg-green-500/5 ring-1 ring-green-500/20">
-            <div className="flex justify-between text-xs text-slate-400">
-              <span>Invested</span>
-              <span className="text-slate-300">{formatMoney(totalInvested)}</span>
-            </div>
-            <div className="flex justify-between text-xs text-slate-400 mt-0.5">
-              <span>Guaranteed Payout</span>
-              <span className="text-slate-300">{formatMoney(totalPayout)}</span>
-            </div>
-            {totalAtRisk > 0 && (
-              <div className="flex justify-between text-xs text-yellow-400 mt-0.5">
-                <span>At Risk (asym)</span>
-                <span>{formatMoney(totalAtRisk)}</span>
+        return (
+          <div key={slug} className="bg-white/[0.03] border border-white/[0.04] rounded-lg p-4">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-semibold text-white/90">{asset}</span>
+                {isArb ? (
+                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400/80 border border-emerald-500/10">
+                    ARB
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-400/80 border border-amber-500/10">
+                    PARTIAL
+                  </span>
+                )}
               </div>
-            )}
-            <div className="flex justify-between text-sm font-semibold text-green-400 mt-1.5 pt-1.5 border-t border-green-500/20">
-              <span>Locked-in Profit</span>
-              <span>{formatPnl(totalProfit)}</span>
+              {pairs > 0 && (
+                <span className="text-xs text-white/40">{fmt(payout)} payout</span>
+              )}
+            </div>
+
+            {/* Bar visualization */}
+            <div className="space-y-1.5">
+              <ShareBar label="YES" shares={yes} cost={pos.yes_avg_cost || 0} />
+              <ShareBar label="NO" shares={no} cost={pos.no_avg_cost || 0} />
+            </div>
+
+            <div className="mt-3 pt-2 border-t border-white/[0.04] flex justify-between text-[11px] text-white/30">
+              <span>{pairs.toFixed(0)} paired</span>
+              {combined > 0 && <span>combined ${combined.toFixed(3)}</span>}
+              {(excessYes >= 1 || excessNo >= 1) && (
+                <span className="text-amber-400/50">
+                  {excessYes >= 1 ? `${excessYes.toFixed(0)} YES` : `${excessNo.toFixed(0)} NO`} exposed
+                </span>
+              )}
             </div>
           </div>
+        )
+      })}
+    </div>
+  )
+}
 
-          {/* Individual positions */}
-          {positionList.map(([slug, pos]) => {
-            const pairs = Math.min(pos.yes_shares, pos.no_shares)
-            const payout = pairs * 1.0
-            const profit = payout - pos.total_invested
-            const combined = pos.yes_avg_cost + pos.no_avg_cost
-            const profitPct = pos.total_invested > 0 ? ((payout / pos.total_invested - 1) * 100).toFixed(1) : '0.0'
-            const asym = asymStates[slug]
-            const isOneSided = asym && asym.status === 'one_leg_held'
+function ShareBar({ label, shares, cost }) {
+  const maxWidth = 100
+  const width = Math.min(shares / 20 * maxWidth, maxWidth) // scale 0-20 shares to 0-100%
+  const isYes = label === 'YES'
 
-            return (
-              <div key={slug} className="rounded-md p-3 bg-slate-700/30">
-                <div className="flex justify-between items-center mb-2">
-                  <span className="font-semibold text-sm">{(pos.asset || slug).toUpperCase()}</span>
-                  {isOneSided ? (
-                    <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-yellow-500/20 text-yellow-400 ring-1 ring-yellow-500/30">
-                      At Risk: {formatMoney(asym.first_leg_cost || 0)}
-                    </span>
-                  ) : (
-                    <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-green-500/20 text-green-400">
-                      {formatPnl(profit)} ({profitPct}%)
-                    </span>
-                  )}
-                </div>
-                <div className="text-xs space-y-1">
-                  <div className="flex justify-between">
-                    <span className="text-green-400">UP: {pos.yes_shares.toFixed(0)} @ ${pos.yes_avg_cost.toFixed(2)}</span>
-                    <span className="text-slate-500">{formatMoney(pos.yes_shares * pos.yes_avg_cost)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-red-400">DOWN: {pos.no_shares.toFixed(0)} @ ${pos.no_avg_cost.toFixed(2)}</span>
-                    <span className="text-slate-500">{formatMoney(pos.no_shares * pos.no_avg_cost)}</span>
-                  </div>
-                  <div className="flex justify-between pt-1 mt-1 border-t border-slate-700/50 text-slate-500">
-                    <span>Combined: ${combined.toFixed(2)}</span>
-                    <span>Payout: ${payout.toFixed(0)}</span>
-                  </div>
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      )}
+  return (
+    <div className="flex items-center gap-2 text-[11px]">
+      <span className={`w-6 text-right font-medium ${isYes ? 'text-white/50' : 'text-white/50'}`}>{label}</span>
+      <div className="flex-1 h-4 bg-white/[0.03] rounded overflow-hidden relative">
+        <div
+          className={`h-full rounded ${isYes ? 'bg-white/[0.08]' : 'bg-white/[0.06]'}`}
+          style={{ width: `${Math.max(width, shares > 0 ? 3 : 0)}%` }}
+        />
+        {shares > 0 && (
+          <span className="absolute inset-0 flex items-center px-2 text-[10px] text-white/40">
+            {shares.toFixed(1)} @ ${cost.toFixed(2)}
+          </span>
+        )}
+      </div>
     </div>
   )
 }

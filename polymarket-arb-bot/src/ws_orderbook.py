@@ -11,12 +11,16 @@ No authentication required for market data.
 import json
 import time
 import threading
+import logging
 from typing import Callable, Optional
 from websocket import WebSocketApp
 from .orderbook import OrderBook, BookLevel, MarketBooks
 
+logger = logging.getLogger(__name__)
+
 WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 PING_INTERVAL = 10  # seconds
+MAX_RECONNECT_DELAY = 30  # seconds
 
 
 class LiveBookManager:
@@ -39,40 +43,50 @@ class LiveBookManager:
         self._lock = threading.Lock()
         self._connected = False
         self._running = False
+        self._reconnect_count = 0
 
-    def start(self):
-        """Start WebSocket connection in background thread."""
-        self._running = True
-        self._ws = WebSocketApp(
+    def _make_ws(self) -> WebSocketApp:
+        """Create a new WebSocketApp with proper headers."""
+        return WebSocketApp(
             WS_URL,
             on_open=self._on_open,
             on_message=self._on_message,
             on_error=self._on_error,
             on_close=self._on_close,
+            header={"Origin": "https://polymarket.com"},
         )
+
+    def start(self):
+        """Start WebSocket connection in background thread."""
+        self._running = True
+        self._ws = self._make_ws()
         self._ws_thread = threading.Thread(
             target=self._run_ws, daemon=True, name="ws-orderbook"
         )
         self._ws_thread.start()
 
     def _run_ws(self):
-        """Run WebSocket with auto-reconnect."""
+        """Run WebSocket with auto-reconnect and exponential backoff."""
+        # Wait until we have something to subscribe to — connecting with
+        # no subscriptions causes the server to immediately close the connection.
+        while self._running and not self._subscribed_ids:
+            time.sleep(0.5)
+
         while self._running:
             try:
-                self._ws.run_forever(ping_interval=0)  # We handle pings manually
+                logger.info(f"[WS] Connecting to {WS_URL} "
+                            f"(attempt #{self._reconnect_count + 1}, "
+                            f"{len(self._subscribed_ids)} subs)")
+                self._ws.run_forever(ping_interval=0)
             except Exception as e:
-                print(f"  [WS] Connection error: {e}")
+                logger.warning(f"[WS] run_forever exception: {type(e).__name__}: {e}")
             if self._running:
                 self._connected = False
-                print("  [WS] Reconnecting in 2s...")
-                time.sleep(2)
-                self._ws = WebSocketApp(
-                    WS_URL,
-                    on_open=self._on_open,
-                    on_message=self._on_message,
-                    on_error=self._on_error,
-                    on_close=self._on_close,
-                )
+                self._reconnect_count += 1
+                delay = min(2 ** self._reconnect_count, MAX_RECONNECT_DELAY)
+                logger.info(f"[WS] Reconnecting in {delay}s (attempt #{self._reconnect_count})")
+                time.sleep(delay)
+                self._ws = self._make_ws()
 
     def stop(self):
         """Stop WebSocket connection."""
@@ -138,6 +152,8 @@ class LiveBookManager:
 
     def _on_open(self, ws):
         self._connected = True
+        self._reconnect_count = 0
+        logger.info(f"[WS] Connected to {WS_URL}")
         print(f"  [WS] Connected to {WS_URL}")
 
         # Subscribe to all tracked tokens
@@ -147,9 +163,10 @@ class LiveBookManager:
                 "type": "market",
             })
             ws.send(msg)
+            logger.info(f"[WS] Subscribed to {len(self._subscribed_ids)} tokens")
             print(f"  [WS] Subscribed to {len(self._subscribed_ids)} tokens")
 
-        # Start keepalive
+        # Start application-level PING keepalive (Polymarket expects text "PING")
         self._ping_thread = threading.Thread(
             target=self._keepalive, daemon=True, name="ws-ping"
         )
@@ -180,15 +197,17 @@ class LiveBookManager:
             self._handle_price_change(data)
 
     def _on_error(self, ws, error):
-        print(f"  [WS] Error: {error}")
+        logger.warning(f"[WS] Error: {type(error).__name__}: {error}")
+        print(f"  [WS] Error: {type(error).__name__}: {error}")
 
     def _on_close(self, ws, close_code, close_msg):
         self._connected = False
         if self._running:
-            print(f"  [WS] Disconnected (code={close_code})")
+            logger.info(f"[WS] Disconnected (code={close_code}, msg={close_msg})")
+            print(f"  [WS] Disconnected (code={close_code}, msg={close_msg})")
 
     def _keepalive(self):
-        """Send PING every 10 seconds to keep connection alive."""
+        """Send application-level PING text every 10s (Polymarket expects this)."""
         while self._running and self._connected:
             try:
                 if self._ws and self._ws.sock and self._ws.sock.connected:

@@ -28,19 +28,28 @@ app = FastAPI(
 _state_manager: StateManager = None
 
 
-def init_app(state_manager: StateManager, reset_fn=None):
+def init_app(state_manager: StateManager, reset_fn=None, set_mode_fn=None,
+             save_state_fn=None, stop_fn=None, start_fn=None, engine_fn=None):
     """
     Initialize the FastAPI app with state manager.
 
     Args:
         state_manager: StateManager instance shared with bot thread
         reset_fn: Callable to reset the bot (from run_web.py)
+        set_mode_fn: Callable to switch operating mode (from run_web.py)
+        save_state_fn: Callable to persist engine state to disk
+        stop_fn: Callable to stop the bot gracefully
+        start_fn: Callable to start the bot from persisted state
+        engine_fn: Callable that returns the current engine (for latency testing)
     """
     global _state_manager
     _state_manager = state_manager
 
-    # Inject state manager and reset function into routes
-    api.init_api(state_manager, reset_fn)
+    # Inject state manager and functions into routes
+    api.init_api(state_manager, reset_fn, set_mode_fn,
+                 save_state_fn=save_state_fn,
+                 stop_fn=stop_fn, start_fn=start_fn,
+                 engine=engine_fn)
     websocket.init_websocket(state_manager)
 
     logger.info("FastAPI app initialized with state manager")

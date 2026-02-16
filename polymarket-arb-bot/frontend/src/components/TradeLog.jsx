@@ -44,6 +44,8 @@ function ResultEntry({ r }) {
   const isWin = profit > 0
   const borderColor = isWin ? 'border-l-green-400' : 'border-l-red-400'
   const profitColor = isWin ? 'text-green-400' : 'text-red-400'
+  const tradeType = r.trade_type || 'unknown'
+  const isArb = tradeType === 'pure_arb'
 
   return (
     <div className={`px-4 py-2.5 border-l-2 ${borderColor}`}>
@@ -54,6 +56,9 @@ function ResultEntry({ r }) {
             <span className="font-semibold text-sm">{(r.asset || '').toUpperCase()}</span>
             <span className="text-xs px-1.5 py-0.5 rounded bg-slate-700 text-slate-300">
               {(r.outcome || '').toUpperCase()}
+            </span>
+            <span className={`text-xs px-1.5 py-0.5 rounded ${isArb ? 'bg-blue-500/20 text-blue-400' : 'bg-purple-500/20 text-purple-400'}`}>
+              {isArb ? 'ARB' : 'ASYM'}
             </span>
           </div>
           <div className="text-xs text-slate-500">

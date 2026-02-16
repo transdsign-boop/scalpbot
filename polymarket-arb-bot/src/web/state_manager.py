@@ -35,6 +35,35 @@ class StateSnapshot:
     # Asymmetric strategy states
     asymmetric_states: Dict[str, Any] = field(default_factory=dict)
 
+    # Error log
+    recent_errors: List[Dict] = field(default_factory=list)
+
+    # PnL history (server-side, survives page refresh)
+    pnl_history: List[Dict] = field(default_factory=list)
+
+    # Mode
+    mode: str = "sandbox"  # "sandbox", "live", "live_dryrun"
+
+    # Strategy toggles
+    asym_enabled: bool = True
+    mm_enabled: bool = False
+
+    # Bot running state
+    bot_running: bool = True
+    bot_started_at: float = field(default_factory=time.time)
+
+    # Activity log (unified event stream)
+    recent_activity: List[Dict] = field(default_factory=list)
+
+    # Detected opportunities
+    recent_opportunities: List[Dict] = field(default_factory=list)
+
+    # Last trade latency
+    last_trade_latency: Dict[str, Any] = field(default_factory=dict)
+
+    # Config summary
+    config: Dict[str, Any] = field(default_factory=dict)
+
     # Metadata
     last_update: float = field(default_factory=time.time)
 
@@ -173,6 +202,87 @@ class StateManager:
         with self._lock:
             self._state.starting_balance = balance
 
+    def set_mode(self, mode: str):
+        """Set the engine mode (sandbox/live/live_dryrun)."""
+        with self._lock:
+            self._state.mode = mode
+
+    def set_asym_enabled(self, enabled: bool):
+        """Toggle the asymmetric strategy on/off at runtime."""
+        with self._lock:
+            self._state.asym_enabled = enabled
+
+    def set_mm_enabled(self, enabled: bool):
+        """Toggle market maker mode on/off at runtime."""
+        with self._lock:
+            self._state.mm_enabled = enabled
+
+    def set_pnl_history(self, history: list):
+        """Set the full PnL history (called on startup sync)."""
+        with self._lock:
+            self._state.pnl_history = list(history)
+
+    def append_pnl_point(self, point: dict):
+        """Append a single PnL data point. Capped at 500."""
+        with self._lock:
+            self._state.pnl_history.append(point)
+            if len(self._state.pnl_history) > 500:
+                self._state.pnl_history = self._state.pnl_history[-500:]
+
+    def add_error(self, error_data: dict):
+        """Add an error entry to the log. Thread-safe, capped at 50."""
+        entry = {
+            "timestamp": time.time(),
+            **error_data,
+        }
+        with self._lock:
+            self._state.recent_errors.insert(0, entry)
+            if len(self._state.recent_errors) > 50:
+                self._state.recent_errors = self._state.recent_errors[:50]
+
+        self._enqueue_update("error", entry)
+
+    def set_bot_running(self, running: bool):
+        """Update bot running state. Resets bot_started_at on start."""
+        with self._lock:
+            self._state.bot_running = running
+            if running:
+                self._state.bot_started_at = time.time()
+
+    def add_activity(self, event_type: str, message: str, details: Dict = None):
+        """Append to activity log. Thread-safe, capped at 200."""
+        entry = {
+            "timestamp": time.time(),
+            "type": event_type,
+            "message": message,
+            "details": details or {},
+        }
+        with self._lock:
+            self._state.recent_activity.insert(0, entry)
+            if len(self._state.recent_activity) > 200:
+                self._state.recent_activity = self._state.recent_activity[:200]
+
+    def add_opportunity(self, opportunity: Dict):
+        """Append to opportunities list. Thread-safe, capped at 50."""
+        entry = {
+            "timestamp": time.time(),
+            **opportunity,
+        }
+        with self._lock:
+            self._state.recent_opportunities.insert(0, entry)
+            if len(self._state.recent_opportunities) > 50:
+                self._state.recent_opportunities = self._state.recent_opportunities[:50]
+
+    def set_last_trade_latency(self, data: Dict):
+        """Store latest trade timing data."""
+        with self._lock:
+            self._state.last_trade_latency = data
+
+    def set_config(self, data: Dict):
+        """Store config summary for display."""
+        with self._lock:
+            self._state.config = data
+
     def reset(self, starting_balance: float = None):
         """Reset all state for a fresh start."""
         with self._lock:
@@ -180,6 +290,7 @@ class StateManager:
             self._state = StateSnapshot()
             self._state.starting_balance = new_balance
             self._state.balance = new_balance
+            self._state.recent_errors = []
             # Drain the update queue
             while not self._update_queue.empty():
                 try:
@@ -208,6 +319,7 @@ class StateManager:
                 "total_fees": self._state.total_fees,
                 "active_markets": len(self._state.markets),
                 "open_positions": len(self._state.positions),
+                "mode": self._state.mode,
                 "last_update": self._state.last_update
             }
 

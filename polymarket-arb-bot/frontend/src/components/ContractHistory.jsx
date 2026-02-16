@@ -62,7 +62,8 @@ export default function ContractHistory({ results }) {
               const noShares = c.no_shares || 0
               const yesCost = c.yes_cost || 0
               const noCost = c.no_cost || 0
-              const paired = yesShares > 0 && noShares > 0
+              const tradeType = c.trade_type || 'unknown'
+              const isArb = tradeType === 'pure_arb'
 
               return (
                 <div key={i} className={`rounded-md p-3 bg-slate-700/30 border-l-2 ${borderColor}`}>
@@ -70,8 +71,8 @@ export default function ContractHistory({ results }) {
                     <div className="flex items-center gap-2">
                       <span className="font-semibold text-sm">{asset}</span>
                       <span className="text-xs px-1.5 py-0.5 rounded bg-slate-700 text-slate-300">{outcome}</span>
-                      <span className={`text-xs px-1.5 py-0.5 rounded ${paired ? 'bg-blue-500/20 text-blue-400' : 'bg-yellow-500/20 text-yellow-400'}`}>
-                        {paired ? 'PAIRED' : 'ONE-SIDED'}
+                      <span className={`text-xs px-1.5 py-0.5 rounded ${isArb ? 'bg-blue-500/20 text-blue-400' : 'bg-purple-500/20 text-purple-400'}`}>
+                        {isArb ? 'ARB' : 'ASYM'}
                       </span>
                     </div>
                     <span className={`font-semibold text-sm ${pColor}`}>{formatPnl(profit)}</span>
